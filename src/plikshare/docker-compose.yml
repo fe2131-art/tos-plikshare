@@ -1,0 +1,140 @@
+# ============================================================
+# PlikShare 1.2.4 (#876, wave101 draft, reconciled with Worker A
+# upstream verification 2026-12-18 — see
+# hidden_files/scripts-wave101/worker-a-upstream-876.md)
+# - Upstream image damiankrychowski/plikshare:1.2.4 (Hub tag API
+#   re-measured 2026-12-18 by Worker A: amd64 176,065,485 B
+#   sha256:29a7affb077d... / arm64 170,097,440 B
+#   sha256:665e57740f90...; manifest list
+#   sha256:c26f47ac6028...; latest == 1.2.4, no newer stable
+#   release. AGPL-3.0, LICENSE text confirmed from raw,
+#   sha256 8486a10c4393... in upstream-LICENSE.txt).
+# - Single container, ASP.NET 10.0, EXPOSE 8080/8081. 8081 is HTTPS
+#   and is NOT published: this package serves plain HTTP on 8080
+#   only (ASPNETCORE_URLS=http://+:8080, as in the official
+#   install script), LAN-only (see .lang Security measures).
+# - DB is SQLite under volumes/main/sqlite (Microsoft.Data.Sqlite;
+#   DataProtection keys also in SQLite). Files + settings live
+#   under the volumes tree. Data path VERIFIED: /app/volumes/main
+#   (official compose mounts <host-dir>:/app/volumes/main:rw).
+# - user: "5678:5678" VERIFIED. Dockerfile: useradd -u 5678
+#   appuser, chown -R appuser /app, USER appuser. The official
+#   install script's compose also uses user: "5678:5678".
+#   Entrypoint is a direct exec ["dotnet", "PlikShare.dll"],
+#   no entrypoint script, no chown, no sudo, no /proc or /sys
+#   dependency (Worker A source grep). D18 does not apply.
+#   Fallback (coordinator only): user: "1000:1000" would also
+#   work IF /app/volumes is writable by uid 1000 — but /app is
+#   appuser-owned at build time, so 5678:5678 is the correct
+#   choice; do not switch without a boot-check reason.
+# - Auth (VERIFIED, Worker A source read): NO fixed default
+#   password and no seeded admin. The app REFUSES to start
+#   unless PlikShare_AppOwners (comma-separated owner emails)
+#   and PlikShare_AppOwnersInitialPassword are both set; on
+#   first boot it creates the owner accounts with that password
+#   (existing users are NOT overwritten). There is NO forced
+#   password-change mechanism in the app, so the .lang and
+#   Remarks tell the admin to change the password after the
+#   first login as an operational practice.
+#   The wrapper below generates the initial password on first
+#   boot (go-drive pattern) and saves it 600 to
+#   /app/volumes/main/.plikshare-initial-password; the password
+#   itself is never written to the log. The owner email is
+#   PLACEHOLDER admin@plikshare.local — COORDINATOR DECISION:
+#   confirm (or replace with) the owner email before shipping;
+#   .lang / Remarks / fix_lang must match the chosen value.
+# - Volumes env (VERIFIED, official install script): the
+#   appsettings default for Volumes.Path is a Windows path
+#   (C:\plikshare-volumes), so the Linux override via env is
+#   REQUIRED: PlikShare_Volumes__Path=volumes,
+#   PlikShare_Volumes__Main__Path=main.
+# - RUN-1 FINDING (boot check 2026-12-18 20:0x JST, coordinator):
+#   mounting appdata at /app/volumes/main FAILS: /app/volumes inside the
+#   image is drwxrwx--- root:root, so uid 5678 cannot traverse into the
+#   bind mount (wrapper died creating the password file, server never
+#   answered). Proven: touch fails with parent 770, passes after
+#   chmod 755 on the parent, and passes when the bind is at
+#   /app/volumes itself (/app is 755). FIX: mount the single appdata
+#   bind at /app/volumes; the app creates main/ (SQLite, uploads)
+#   underneath it. The wrapper mkdir -p's the password file's dir.
+# - Healthcheck probe: the image ships NEITHER wget NOR curl (run 1),
+#   so the wget probe cannot work. Switched to the bonjourr-pattern
+#   bash /dev/tcp probe (bash exists at /usr/bin/bash), requesting
+#   GET /api/health-check/ and grepping the 200 status line.
+# - PlikShare_AppUrl: NOT set in this draft. The official script
+#   sets it to the public https://<domain> URL; its code-level
+#   use (link generation etc.) was not traced by Worker A.
+#   COORDINATOR DECISION: set it (to what value on a NAS?) or
+#   leave unset after checking the default behaviour.
+# - PlikShare_EncryptionPasswords (Managed encryption master
+#   password): NOT set in this draft. Behaviour when unset was
+#   not traced by Worker A. COORDINATOR DECISION.
+# - Telemetry / update check / analytics: NONE in the upstream
+#   source (Worker A full-tree grep). Outbound traffic only via
+#   admin-configured integrations (SMTP/Resend/SES, S3, Textract,
+#   ChatGPT, OIDC) — none configured in this package.
+# - No secrets are set in environment as literals: the initial
+#   password is generated at first boot and read from the 600
+#   file, never hard-coded here. TZ only as a literal.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: damiankrychowski/plikshare:1.2.4
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - ASPNETCORE_URLS=http://+:8080
+      - PlikShare_Volumes__Path=volumes
+      - PlikShare_Volumes__Main__Path=main
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/volumes
+    ports:
+      - "19479:8080"
+    user: "5678:5678"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # First boot only: generate the owner initial password and
+        # save it 600. The app requires PlikShare_AppOwners and
+        # PlikShare_AppOwnersInitialPassword at startup and creates
+        # the owner accounts with that password on first boot only;
+        # existing users are never overwritten, so this file is
+        # read (not regenerated) on later boots.
+        PW_FILE=/app/volumes/main/.plikshare-initial-password
+        mkdir -p "$(dirname "$PW_FILE")"
+        if [ ! -s "$PW_FILE" ]; then
+          # ASP.NET Identity password policy (run 3, 2026-12-18):
+          # at least one uppercase letter AND one non-alphanumeric
+          # character, or owner creation throws and the app refuses
+          # to start. 46 hex chars + "A!" = 48 chars, satisfies both.
+          HEX_PW=$(head -c 23 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          NEW_PW="${HEX_PW}A!"
+          printf '%s' "$NEW_PW" > "$PW_FILE"
+          chmod 600 "$PW_FILE"
+          echo "plikshare: initial owner password generated and saved in /app/volumes/main/.plikshare-initial-password"
+        fi
+        export PlikShare_AppOwnersInitialPassword=$(cat "$PW_FILE")
+        # PLACEHOLDER owner email — coordinator must confirm or
+        # replace before shipping (.lang / Remarks must match).
+        export PlikShare_AppOwners=admin@plikshare.local
+        # The stock entrypoint runs with WORKDIR /app; the wrapper
+        # must do the same or `dotnet PlikShare.dll` (relative)
+        # fails with "application does not exist" (run 2, 2026-12-18).
+        cd /app
+        exec dotnet PlikShare.dll
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /api/health-check/ HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -q ' 200 '"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19479
+    protocol: http
